@@ -1,0 +1,4 @@
+# Build output, sources and logs
+/build/
+/src/
+*.log

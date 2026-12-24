@@ -1,0 +1,14 @@
+diff --git a/libstdc++-v3/include/bits/c++config b/libstdc++-v3/include/bits/c++config
+--- a/libstdc++-v3/include/bits/c++config
++++ b/libstdc++-v3/include/bits/c++config
+@@ -655,7 +655,9 @@
+ // in constant expressions.
+ namespace std
+ {
+-  __attribute__((__always_inline__,__visibility__("default")))
++  // extern "C++": as for __is_constant_evaluated (patch 0002), <c++config.h> can be
++  // included inside extern "C" (mingw-w64 <winnt.h> -> <x86intrin.h>).
++  extern "C++" __attribute__((__always_inline__,__visibility__("default")))
+   inline void
+   __glibcxx_assert_fail()
+   { }

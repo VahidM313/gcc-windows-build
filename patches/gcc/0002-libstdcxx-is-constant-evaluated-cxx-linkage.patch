@@ -1,0 +1,15 @@
+diff --git a/libstdc++-v3/include/bits/c++config b/libstdc++-v3/include/bits/c++config
+index e23d9dd3c..24ce0f9f4 100644
+--- a/libstdc++-v3/include/bits/c++config
++++ b/libstdc++-v3/include/bits/c++config
+@@ -583,7 +583,9 @@ namespace std
+   // This can be used without checking if the compiler supports the feature.
+   // The macro _GLIBCXX_HAVE_IS_CONSTANT_EVALUATED can be used to check if
+   // the compiler support is present to make this function work as expected.
+-  __attribute__((__always_inline__))
++  // extern "C++": <c++config.h> can be included inside extern "C" (e.g. via
++  // mingw-w64 <winnt.h> -> <x86intrin.h>), as for __terminate above.
++  extern "C++" __attribute__((__always_inline__))
+   _GLIBCXX_CONSTEXPR inline bool
+   __is_constant_evaluated() _GLIBCXX_NOEXCEPT
+   {

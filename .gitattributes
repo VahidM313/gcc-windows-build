@@ -1,0 +1,3 @@
+# LF everywhere: a patch with CRLF does not apply
+* text eol=lf
+*.patch -text

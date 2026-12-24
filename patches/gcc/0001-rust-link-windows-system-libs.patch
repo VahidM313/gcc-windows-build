@@ -1,0 +1,13 @@
+diff --git a/gcc/rust/Make-lang.in b/gcc/rust/Make-lang.in
+index 878613f70..1ef3a3d46 100644
+--- a/gcc/rust/Make-lang.in
++++ b/gcc/rust/Make-lang.in
+@@ -270,7 +270,7 @@ crab1$(exeext): $(RUST_ALL_OBJS) attribs.o $(BACKEND) $(LIBDEPS) $(LIBPROC_MACRO
+ 	+$(LLINKER) $(ALL_LINKERFLAGS) $(LDFLAGS) -o $@ \
+ 	      $(RUST_ALL_OBJS) attribs.o $(BACKEND) \
+ 	      $(LIBS) $(CRAB1_LIBS) $(LIBPROC_MACRO_INTERNAL) $(LIBFORMAT_PARSER) $(LIBFFI_POLONIUS) \
+- 		  $(BACKENDLIBS)
++ 		  $(BACKENDLIBS) -lws2_32 -luserenv -lbcrypt -lntdll
+ 	@$(call LINK_PROGRESS,$(INDEX.rust),end)
+ 
+ # Build hooks.
