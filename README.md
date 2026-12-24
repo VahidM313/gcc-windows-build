@@ -18,4 +18,4 @@ cd gcc-windows-build
   (nothing changed). ccache keeps compiled files in `build/ccache` (`$env:CCACHE_DISABLE = 1` turns it off). It did not make a clean GCC
   stage faster in this test (74 minutes, with more work next to it).
 - `patches/` holds the local changes to the sources. Each patch has a comment that says why it exists.
-- License: [MIT](LICENSE) for the scripts. The sources in `src/` and the patches keep the licenses of their projects.
+- License: [MIT](LICENSE) for the scripts. The sources in `src/` and the patches keep the licenses of their projects. The built toolchain has the license texts of all its parts in `share\licenses`.

@@ -50,6 +50,7 @@ STAGES (-Stage):
   Runtime      Put every DLL the tools need next to each .exe (hardlinks), so
                the toolchain works without being on PATH. Runs after GCC and
                GDB; alone it can fix any prefix: -Stage Runtime -StagePrefix C:\gcc
+               Also collects the license texts in share\licenses
   Verify       Check the staged toolchain (single libstdc++, valid
                libstdc++.modules.json, no host files on target paths, DLLs per
                .exe, 'import std' + std::format test with no compiler on PATH,
@@ -688,6 +689,63 @@ function Copy-RuntimeDlls([string]$prefix = $StagePrefix) {
     }
 }
 
+# DLLs that this script builds itself. All others in bin come from MSYS2.
+$OwnDlls = '^(libatomic|libgcc_s_seh|libgomp|libquadmath|libssp|libstdc\+\+|libtbb|libwinpthread|liblto_plugin)'
+
+function Get-ForeignDlls([string]$prefix) {
+    Get-ChildItem (Join-Path $prefix "bin") -Filter *.dll -File | Where-Object Name -notmatch $OwnDlls
+}
+
+# share\licenses: the license text of everything in the prefix, and README.txt
+# with the package and version of each DLL from MSYS2. Whoever gets a copy of
+# the toolchain must get these texts too.
+function Copy-Licenses([string]$prefix = $StagePrefix) {
+    Write-Host "Collecting the license texts in $prefix\share\licenses..." -ForegroundColor Cyan
+    $target = Join-Path $prefix "share\licenses"
+    Remove-IfExists $target
+    $texts = [ordered]@{
+        'gcc'         = 'gcc\COPYING', 'gcc\COPYING3', 'gcc\COPYING.LIB', 'gcc\COPYING3.LIB', 'gcc\COPYING.RUNTIME'
+        'binutils'    = 'binutils\COPYING', 'binutils\COPYING3', 'binutils\COPYING.LIB', 'binutils\COPYING3.LIB'  # and GDB
+        'mingw-w64'   = 'mingw-w64\COPYING', 'mingw-w64\COPYING.MinGW-w64\COPYING.MinGW-w64.txt',
+                        'mingw-w64\COPYING.MinGW-w64-runtime\COPYING.MinGW-w64-runtime.txt'
+        'winpthreads' = @('mingw-w64\mingw-w64-libraries\winpthreads\COPYING')
+        'oneTBB'      = @('oneTBB\LICENSE.txt')
+    }
+    foreach ($name in $texts.Keys) {
+        $dir = New-Item -ItemType Directory -Force (Join-Path $target $name)
+        foreach ($file in $texts[$name]) { Copy-Item (Join-Path $SourceRoot $file) $dir -ErrorAction Stop }
+    }
+
+    $pacman = Join-Path $MsysRoot "usr\bin\pacman.exe"
+    $lines = foreach ($dll in (Get-ForeignDlls $prefix)) {
+        $package = & $pacman -Qoq "/ucrt64/bin/$($dll.Name)" 2>$null
+        if (-not $package) { throw "$($dll.Name) belongs to no MSYS2 package: its license is unknown" }
+        $info = & $pacman -Qi $package
+        $license = ("$($info -match '^Licenses')" -replace '^Licenses\s*:\s*' -replace 'spdx:' -replace '\s+', ' ').Trim()
+        $version = ("$($info -match '^Version')" -replace '^Version\s*:\s*').Trim()
+        $name = $package -replace '^mingw-w64-ucrt-x86_64-'
+
+        $dir = New-Item -ItemType Directory -Force (Join-Path $target $name)
+        $msysText = Join-Path $MsysRoot "ucrt64\share\licenses\$name"
+        $ownText = Join-Path $Root "licenses\$name.txt"       # for packages without a text in MSYS2
+        $where = "$name\"
+        if (Test-Path $msysText) { Copy-Item "$msysText\*" $dir -Recurse }
+        elseif (Test-Path $ownText) { Copy-Item $ownText $dir }
+        elseif ($license -match 'GPL') { Remove-Item $dir; $where = 'gcc\ (the same GPL and LGPL texts)' }
+        else { throw "No license text for $package ($license). Save it as licenses\$name.txt in this repository." }
+        '{0,-18} {1,-10} {2,-10} {3,-36} {4}' -f $dll.Name, $name, $version, $license, $where
+    }
+    @("Licenses of the programs and libraries in this folder.",
+      "",
+      "GCC, Binutils and GDB: GPL 3. Programs that you compile with this GCC are not under the GPL:",
+      "see gcc\COPYING.RUNTIME (GCC Runtime Library Exception).",
+      "",
+      "DLLs in bin that come from MSYS2 (sources: https://packages.msys2.org):",
+      "",
+      ('{0,-18} {1,-10} {2,-10} {3,-36} {4}' -f 'DLL', 'Package', 'Version', 'License', 'Text')
+      $lines) | Set-Content (Join-Path $target "README.txt")
+}
+
 # ---------------------------------------------------------------------------
 # Stage: GDB
 # ---------------------------------------------------------------------------
@@ -995,6 +1053,14 @@ function Verify-Toolchain([string]$prefix = $StagePrefix) {
         if (Test-Path (Join-Path $prefix $rel)) { throw "Host-only file on a target search path: $prefix\$rel" }
     }
 
+    # 3b2. The license texts are there, for each DLL from MSYS2 too.
+    $licenses = Join-Path $prefix "share\licenses\README.txt"
+    if (-not (Test-Path $licenses)) { throw "No license texts in $prefix\share\licenses (run '-Stage Runtime')" }
+    $listed = Get-Content $licenses -Raw
+    foreach ($dll in (Get-ForeignDlls $prefix)) {
+        if (-not $listed.Contains($dll.Name)) { throw "$($dll.Name) is not in $licenses (run '-Stage Runtime')" }
+    }
+
     # 3c. Every .exe finds its whole DLL chain in its own folder (or System32),
     #     the way Windows loads it when the toolchain is not on PATH.
     $objdump = Get-Objdump $prefix
@@ -1095,10 +1161,10 @@ switch ($Stage) {
     'Headers'     { Run-Headers }
     'CRT'         { Run-Headers; Run-CRT; Run-Winpthreads }
     'Winpthreads' { Run-Winpthreads }
-    'GCC'         { Require-Stage; Run-GCC; Optimize-Toolchain; Copy-RuntimeDlls }
-    'GDB'         { Require-Stage; Run-GDB; Optimize-Toolchain; Copy-RuntimeDlls }
-    'TBB'         { Require-Stage; Run-TBB; Copy-RuntimeDlls }
-    'Runtime'     { Require-Stage; Copy-RuntimeDlls }
+    'GCC'         { Require-Stage; Run-GCC; Optimize-Toolchain; Copy-RuntimeDlls; Copy-Licenses }
+    'GDB'         { Require-Stage; Run-GDB; Optimize-Toolchain; Copy-RuntimeDlls; Copy-Licenses }
+    'TBB'         { Require-Stage; Run-TBB; Copy-RuntimeDlls; Copy-Licenses }
+    'Runtime'     { Require-Stage; Copy-RuntimeDlls; Copy-Licenses }
     'Verify'      { Require-Stage; Verify-Toolchain }
     'Install'     { Install-Toolchain }
     'All' {
@@ -1112,6 +1178,7 @@ switch ($Stage) {
         Optimize-Toolchain   # strip first: stripping rewrites files and would break the DLL hardlinks
         Copy-RuntimeDlls
         Run-TBB              # after the DLLs: cmake starts the staged g++ outside MSYS2
+        Copy-Licenses
         Install-Toolchain
     }
 }
