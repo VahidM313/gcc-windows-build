@@ -41,7 +41,7 @@ $Packages = @(
     'mingw-w64-ucrt-x86_64-zstd', 'mingw-w64-ucrt-x86_64-zlib',
     'mingw-w64-ucrt-x86_64-libiconv', 'mingw-w64-ucrt-x86_64-dlfcn',
     'mingw-w64-ucrt-x86_64-rust', 'mingw-w64-ucrt-x86_64-termcap',
-    'mingw-w64-ucrt-x86_64-xxhash',
+    'mingw-w64-ucrt-x86_64-xxhash', 'mingw-w64-ucrt-x86_64-ccache',
     'git', 'make', 'texinfo', 'diffutils', 'bison', 'flex', 'patch', 'tar'
 )
 

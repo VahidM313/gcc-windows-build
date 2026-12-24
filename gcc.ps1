@@ -4,6 +4,7 @@ param(
     [switch]$Update           = $false,
     [switch]$Clean            = $false,
     [switch]$Bootstrap        = $false, # Full 3-stage bootstrap (slower) vs fast 1-stage
+    [string[]]$Languages      = @('c', 'c++'), # also possible: rust, fortran
     [string]$Prefix           = "C:\gcc",
     [string]$StagePrefix      = "",     # Default: "$Prefix.new" (same drive -> instant swap)
     [string]$SourceDir        = "",     # Optional source directory override (auto-detects ~/src if present)
@@ -30,7 +31,7 @@ older build can survive an update.
 
 Usage:
   .\gcc.ps1 [-Stage <Binutils|Headers|CRT|Winpthreads|GCC|GDB|TBB|Runtime|Verify|Install|All>]
-            [-Jobs <int>] [-Clean] [-Update] [-Bootstrap]
+            [-Jobs <int>] [-Clean] [-Update] [-Bootstrap] [-Languages <list>]
             [-Prefix <path>] [-StagePrefix <path>] [-GccBranch <branch>] [-TbbTag <tag>] [-Help]
 
 STAGES (-Stage):
@@ -61,9 +62,15 @@ STAGES (-Stage):
 
 OPTIONS:
   -Jobs <int>          Parallel jobs. Default (0): based on RAM (~1.5GB/job) and cores.
-  -Clean               Delete build directories before building.
+  -Clean               Delete build directories before building. The compiler cache
+                       (build\ccache, at most 10 GB) stays; to build without it:
+                       $`env:CCACHE_DISABLE = 1
   -Update              'git pull --rebase' all source repositories before building.
   -Bootstrap           Full 3-stage bootstrap of GCC (thorough but 3x slower).
+  -Languages <list>    Languages of GCC [Default: c,c++]. More: rust, fortran, e.g.
+                       -Languages "c,c++,rust,fortran". Another list than last time
+                       starts the GCC build directory over. Use it with -Stage All:
+                       a single stage does not remove a language from the prefix.
   -Prefix <path>       Final installation directory [Default: C:\gcc].
   -StagePrefix <path>  Staging directory [Default: <Prefix>.new]. Keep it on the
                        same drive as -Prefix so the swap is a rename.
@@ -90,6 +97,14 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $StagePrefix) { $StagePrefix = "$Prefix.new" }
 if ($StagePrefix -match ' ' -or $Prefix -match ' ') { throw "Prefix paths must not contain spaces (autotools)." }
+
+# One string for configure, always in the same order. C and C++ are always built.
+# (The list comes as one string from 'pwsh -File', as an array inside PowerShell.)
+$KnownLanguages = 'c', 'c++', 'rust', 'fortran'
+$wanted = @(($Languages -join ',') -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+$unknown = @($wanted | Where-Object { $_ -notin $KnownLanguages })
+if ($unknown.Count) { throw "Unknown language: $($unknown -join ', '). Possible: $($KnownLanguages -join ', ')" }
+$GccLanguages = @($KnownLanguages | Where-Object { $_ -in 'c', 'c++' -or $_ -in $wanted }) -join ','
 
 # Auto-detect sources in MSYS2 home directory if already downloaded there
 if ($SourceDir -and (Test-Path $SourceDir)) {
@@ -152,8 +167,22 @@ function Run-MsysScript([string]$scriptContent, [string]$scriptName) {
     New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
     $scriptFile = Join-Path $scriptDir "$scriptName.sh"
 
+    # ccache: unchanged files are not compiled again, also after -Clean. The
+    # target libraries are built by the new compiler itself and are not cached.
+    # CC and CXX name it, not its wrapper folder /ucrt64/lib/ccache/bin on PATH:
+    # windres starts plain 'gcc', gcc.exe then searches PATH for its own name to
+    # find its folder, finds the wrapper script there, and has no cc1.
+    $prelude = @"
+set -e
+if [ -x /ucrt64/bin/ccache.exe ]; then
+    export CCACHE_DIR="$($BuildRoot -replace '\\', '/')/ccache" CCACHE_MAXSIZE=10G
+    export CC="ccache gcc" CXX="ccache g++"
+fi
+
+"@ -replace "`r`n", "`n"
+
     # Write script with standard Unix LF line endings (UTF-8 without BOM)
-    $cleanContent = "set -e`n" + ($scriptContent -replace "`r`n", "`n")
+    $cleanContent = $prelude + ($scriptContent -replace "`r`n", "`n")
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($scriptFile, $cleanContent, $utf8NoBom)
 
@@ -181,14 +210,16 @@ function Remove-IfExists([string]$path) {
 
 # A build directory is configured for one prefix (autotools bakes --prefix into
 # the Makefiles). Reuse it only if it was configured for the current staging
-# prefix; otherwise start it over. Returns the MSYS path of the directory.
-function Prepare-BuildDir([string]$name) {
+# prefix (and the same $options, if any); otherwise start it over. Returns the
+# MSYS path of the directory.
+function Prepare-BuildDir([string]$name, [string]$options = "") {
     $dir = Join-Path $BuildRoot $name
     $stamp = Join-Path $dir ".prefix"
     $current = if (Test-Path $stamp) { (Get-Content $stamp -Raw).Trim() } else { "" }
-    if ($Clean -or ((Test-Path $dir) -and $current -ne $StagePrefix)) { Remove-IfExists $dir }
+    $wantedStamp = if ($options) { "$StagePrefix $options" } else { $StagePrefix }
+    if ($Clean -or ((Test-Path $dir) -and $current -ne $wantedStamp)) { Remove-IfExists $dir }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Set-Content -Path $stamp -Value $StagePrefix
+    Set-Content -Path $stamp -Value $wantedStamp
     return (Convert-ToMsysPath $dir)
 }
 
@@ -317,12 +348,24 @@ apply_patches() {
     done
 }
 
+# Fingerprint of a checkout: commit, all local changes, our patches. When it is
+# the same as after the last run, the files are left alone: taking the patches
+# out and in again gives them a new date, and make compiles far too much.
+fingerprint() {
+    { git rev-parse HEAD; git diff; cat "`$PATCHES/`$1"/*.patch 2>/dev/null || true; echo "$TbbTag"; } | sha256sum | cut -d' ' -f1
+}
+
 for repo in binutils mingw-w64 gcc oneTBB; do
     cd "$MsysSrc/`$repo"
     # Sources must keep LF endings whichever git (MSYS2 or Git for Windows,
     # whose system config sets autocrlf=true) touches the checkout.
     git config core.autocrlf false
     git config core.eol lf
+    stamp="`$(git rev-parse --git-dir)/local-patches.sha256"
+    if [ "$Update" != "True" ] && [ -f "`$stamp" ] && [ "`$(cat "`$stamp")" = "`$(fingerprint "`$repo")" ]; then
+        echo "`$repo: `$(git log -1 --format='%h %cd' --date=short) (unchanged, patches present)"
+        continue
+    fi
     unapply_patches "`$repo"
     if ! git diff --quiet; then
         if git diff --ignore-cr-at-eol --quiet; then
@@ -346,6 +389,7 @@ for repo in binutils mingw-w64 gcc oneTBB; do
         update_repo "`$branch" || { echo "ERROR: update failed 3 times in `$repo"; exit 1; }
     fi
     apply_patches "`$repo"
+    fingerprint "`$repo" > "`$stamp"
     echo "`$repo: `$(git log -1 --format='%h %cd' --date=short)"
 done
 "@
@@ -495,11 +539,11 @@ echo "Winpthreads installed -> $MsysPrefix/$Target"
 # Stage: GCC
 # ---------------------------------------------------------------------------
 function Run-GCC {
-    $msysDir = Prepare-BuildDir "gcc"
+    $msysDir = Prepare-BuildDir "gcc" "languages=$GccLanguages"
 
     Write-Host ""
     Write-Host "================================"
-    Write-Host " Stage: GCC & G++"
+    Write-Host " Stage: GCC ($GccLanguages)"
     Write-Host "================================"
 
     $bootstrapFlag = if ($Bootstrap) { "--enable-bootstrap" } else { "--disable-bootstrap" }
@@ -538,7 +582,7 @@ if [ ! -f "Makefile" ]; then
         --with-native-system-header-dir=/$Target/include \
         --target=$Target \
         --host=$Target \
-        --enable-languages=c,c++,rust,fortran \
+        --enable-languages=$GccLanguages \
         --disable-multilib \
         --disable-nls \
         --disable-werror \
