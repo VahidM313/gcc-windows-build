@@ -1,0 +1,24 @@
+[submodule "src/binutils"]
+	path = src/binutils
+	url = https://github.com/gnutools/binutils-gdb.git
+	branch = master
+	shallow = true
+	ignore = dirty
+[submodule "src/mingw-w64"]
+	path = src/mingw-w64
+	url = https://github.com/mingw-w64/mingw-w64.git
+	branch = master
+	shallow = true
+	ignore = dirty
+[submodule "src/gcc"]
+	path = src/gcc
+	url = https://github.com/gcc-mirror/gcc.git
+	branch = releases/gcc-16
+	shallow = true
+	ignore = dirty
+[submodule "src/oneTBB"]
+	path = src/oneTBB
+	url = https://github.com/uxlfoundation/oneTBB.git
+	branch = master
+	shallow = true
+	ignore = dirty

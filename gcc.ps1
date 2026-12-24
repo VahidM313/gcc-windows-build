@@ -104,6 +104,11 @@ if ($SourceDir -and (Test-Path $SourceDir)) {
 }
 $BuildRoot  = Join-Path $Root "build"
 
+# In a git checkout of this repository, src\* are submodules: missing sources
+# then come at the pinned commits (known to build), not at the newest ones.
+$UseSubmodules = (Test-Path (Join-Path $Root ".gitmodules")) -and
+    ([System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\') -eq [System.IO.Path]::GetFullPath((Join-Path $Root "src")))
+
 # MSYS2 shell launcher. MSYS2 itself is installed (if missing) by
 # Ensure-BootstrapTools through setup-msys2.ps1.
 $MsysShell = Join-Path $MsysRoot "msys2_shell.cmd"
@@ -245,24 +250,43 @@ retry() {
 clone_once() { rm -rf "`$3"; git clone --depth=1 -b "`$1" "`$2" "`$3"; }   # <branch> <url> <dir>
 clone() { retry clone_once "`$@"; }
 
-if [ ! -d "binutils/.git" ]; then
+# In a submodule .git is a file, in a clone it is a folder: test with -e.
+if [ "$UseSubmodules" = "True" ]; then
+    for repo in binutils mingw-w64 gcc oneTBB; do
+        if [ ! -e "`$repo/.git" ]; then
+            echo "Fetching the pinned commit of `$repo..."
+            retry git -C "$(Convert-ToMsysPath $Root)" submodule update --init --depth 1 "src/`$repo"
+        fi
+    done
+fi
+
+# Newest commit of <branch>. A submodule is on no branch: 'git pull' fails there.
+update_repo() {
+    if git symbolic-ref -q HEAD >/dev/null; then
+        retry git pull --rebase
+    else
+        retry git fetch --depth=1 origin "`$1" && git checkout -q FETCH_HEAD
+    fi
+}
+
+if [ ! -e "binutils/.git" ]; then
     echo "Cloning Binutils ($BinutilsBranch)..."
     clone "$BinutilsBranch" https://sourceware.org/git/binutils-gdb.git binutils || \
     clone master https://sourceware.org/git/binutils-gdb.git binutils
 fi
 
-if [ ! -d "mingw-w64/.git" ]; then
+if [ ! -e "mingw-w64/.git" ]; then
     echo "Cloning MinGW-w64 (master)..."
     clone master https://github.com/mingw-w64/mingw-w64.git mingw-w64
 fi
 
-if [ ! -d "gcc/.git" ]; then
+if [ ! -e "gcc/.git" ]; then
     echo "Cloning GCC ($GccBranch)..."
     clone "$GccBranch" https://github.com/gcc-mirror/gcc.git gcc || \
     clone master https://github.com/gcc-mirror/gcc.git gcc
 fi
 
-if [ ! -d "oneTBB/.git" ]; then
+if [ ! -e "oneTBB/.git" ]; then
     echo "Cloning oneTBB ($TbbTag)..."
     clone "$TbbTag" https://github.com/uxlfoundation/oneTBB.git oneTBB
 fi
@@ -318,7 +342,8 @@ for repo in binutils mingw-w64 gcc oneTBB; do
         fi
     elif [ "$Update" = "True" ]; then
         echo "Updating `$repo..."
-        retry git pull --rebase || { echo "ERROR: git pull failed 3 times in `$repo"; exit 1; }
+        case "`$repo" in gcc) branch="$GccBranch" ;; *) branch=master ;; esac
+        update_repo "`$branch" || { echo "ERROR: update failed 3 times in `$repo"; exit 1; }
     fi
     apply_patches "`$repo"
     echo "`$repo: `$(git log -1 --format='%h %cd' --date=short)"
