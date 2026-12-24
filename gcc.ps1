@@ -421,6 +421,20 @@ echo "MinGW-w64 headers installed -> $MsysPrefix/$Target/include"
 }
 
 # ---------------------------------------------------------------------------
+# PATH of the CRT, Winpthreads and GCC stages: the staged binutils, and always
+# the GCC of MSYS2 as compiler. In a build from zero the prefix has no compiler
+# yet. When a stage is run again it has one: that would be found first, and link
+# its new crt2.o with the older libmingw32.a of MSYS2 (undefined '__xp_a').
+# ---------------------------------------------------------------------------
+$UseHostCompiler = @"
+if [ -e "$MsysPrefix/bin/gcc.exe" ]; then
+    export PATH="/ucrt64/bin:$MsysPrefix/bin:`$PATH"
+else
+    export PATH="$MsysPrefix/bin:`$PATH"
+fi
+"@
+
+# ---------------------------------------------------------------------------
 # Stage: MinGW-w64 CRT
 # ---------------------------------------------------------------------------
 function Run-CRT {
@@ -432,7 +446,7 @@ function Run-CRT {
     Write-Host "================================"
 
     $crtScript = @"
-export PATH="$MsysPrefix/bin:`$PATH"
+$UseHostCompiler
 cd "$msysDir"
 if [ ! -f "Makefile" ]; then
     "$MsysSrc/mingw-w64/mingw-w64-crt/configure" \
@@ -461,7 +475,7 @@ function Run-Winpthreads {
     Write-Host "================================"
 
     $pthreadsScript = @"
-export PATH="$MsysPrefix/bin:`$PATH"
+$UseHostCompiler
 cd "$msysDir"
 if [ ! -f "Makefile" ]; then
     "$MsysSrc/mingw-w64/mingw-w64-libraries/winpthreads/configure" \
@@ -491,7 +505,7 @@ function Run-GCC {
     $bootstrapFlag = if ($Bootstrap) { "--enable-bootstrap" } else { "--disable-bootstrap" }
 
     $gccScript = @"
-export PATH="$MsysPrefix/bin:`$PATH"
+$UseHostCompiler
 export lt_cv_deplibs_check_method='pass_all'
 export gcc_cv_have_tls=yes
 export glibcxx_cv_atomic_word=yes
@@ -504,9 +518,11 @@ REL_SRC=`$(realpath --relative-to="." "$MsysSrc/gcc")
 # plugin loader): its DLL goes to bin/. Its import library and dlfcn.h must NOT
 # go to lib/ and include/: that is also the new compiler's own library path, so
 # a libdl there makes libgomp's configure enable PLUGIN_SUPPORT and the build
-# then fails on the missing <dlfcn.h> in the target headers.
+# then fails on the missing <dlfcn.h> in the target headers. The same for the DLL
+# next to ld.exe (the Runtime stage puts it there, and -ldl also finds a DLL):
+# Copy-RuntimeDlls brings it back after this stage.
 mkdir -p "$MsysPrefix/lib" "$MsysPrefix/include" "$MsysPrefix/bin"
-rm -f "$MsysPrefix"/lib/libdl.* "$MsysPrefix"/include/dlfcn.h   # left by older runs
+rm -f "$MsysPrefix"/lib/libdl.* "$MsysPrefix"/include/dlfcn.h "$MsysPrefix/$Target/bin/libdl.dll"   # left by older runs
 for lib in libiconv libz.a libz.dll.a libzstd libgmp libgmpxx libisl libmpc libmpfr; do
     cp -u /ucrt64/lib/`$lib* "$MsysPrefix/lib/" 2>/dev/null || true
 done
