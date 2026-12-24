@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Binutils', 'Headers', 'CRT', 'Winpthreads', 'GCC', 'GDB', 'Runtime', 'Verify', 'Install', 'All')]
+    [ValidateSet('Binutils', 'Headers', 'CRT', 'Winpthreads', 'GCC', 'GDB', 'TBB', 'Runtime', 'Verify', 'Install', 'All')]
     [string]$Stage            = 'All',
     [switch]$Update           = $false,
     [switch]$Clean            = $false,
@@ -10,6 +10,7 @@ param(
     [string]$MsysRoot         = "D:\msys64",
     [string]$GccBranch        = "releases/gcc-16",
     [string]$BinutilsBranch   = "binutils-2_44-branch",
+    [string]$TbbTag           = "v2023.3.0", # oneTBB release tag (fixed: -Update does not move it)
     [int]$Jobs                = 0,      # 0 = auto-calculate safe jobs based on RAM & CPU
     [int]$SwapWaitMinutes     = 30,     # how long Install waits for programs using $Prefix to exit
     [switch]$Help             = $false
@@ -28,25 +29,30 @@ compiler keeps working until the new one is proven good, and no file from an
 older build can survive an update.
 
 Usage:
-  .\gcc.ps1 [-Stage <Binutils|Headers|CRT|Winpthreads|GCC|GDB|Runtime|Verify|Install|All>]
+  .\gcc.ps1 [-Stage <Binutils|Headers|CRT|Winpthreads|GCC|GDB|TBB|Runtime|Verify|Install|All>]
             [-Jobs <int>] [-Clean] [-Update] [-Bootstrap]
-            [-Prefix <path>] [-StagePrefix <path>] [-GccBranch <branch>] [-Help]
+            [-Prefix <path>] [-StagePrefix <path>] [-GccBranch <branch>] [-TbbTag <tag>] [-Help]
 
 STAGES (-Stage):
   All          Fresh staging prefix, then Binutils -> Headers -> CRT ->
-               Winpthreads -> GCC -> GDB -> strip -> Runtime -> Verify -> Install [Default]
+               Winpthreads -> GCC -> GDB -> strip -> Runtime -> TBB -> Verify -> Install [Default]
   Binutils     Build GNU Binutils (as, ld, ar, ranlib, objdump, windres, etc.)
   Headers      Install MinGW-w64 Windows SDK and C runtime headers
   CRT          Build MinGW-w64 C Runtime library (targeting UCRT)
   Winpthreads  Build MinGW winpthreads (POSIX threads for C++11/14/17/20/23/26)
   GCC          Build GNU C & C++ compiler with C++23/26 'import std' support
   GDB          Build GDB
+  TBB          Build oneTBB. libstdc++ runs std::execution::par on all cores
+               only when its headers exist; such programs then link -ltbb12
+               (all other programs do not need it). 'import std' stays on one
+               thread: libstdc++ turns TBB off in bits/std.cc
   Runtime      Put every DLL the tools need next to each .exe (hardlinks), so
                the toolchain works without being on PATH. Runs after GCC and
                GDB; alone it can fix any prefix: -Stage Runtime -StagePrefix C:\gcc
   Verify       Check the staged toolchain (single libstdc++, valid
                libstdc++.modules.json, no host files on target paths, DLLs per
-               .exe, 'import std' + std::format test with no compiler on PATH)
+               .exe, 'import std' + std::format test with no compiler on PATH,
+               std::execution::par on several threads, find_package(TBB))
   Install      Verify, then swap the staged prefix into -Prefix
 
   Single stages work on the existing staging prefix, so a failed run can be
@@ -65,6 +71,7 @@ OPTIONS:
                        package (new computer: nothing to set up by hand).
                        Update MSYS2 itself with: .\setup-msys2.ps1 -Update
   -GccBranch <branch>  GCC Git branch [Default: releases/gcc-16].
+  -TbbTag <tag>        oneTBB release tag [Default: v2023.3.0]. Stays fixed with -Update.
   -Help                Display this command guide.
 
 COMMON COMMANDS:
@@ -254,6 +261,11 @@ if [ ! -d "gcc/.git" ]; then
     clone master https://github.com/gcc-mirror/gcc.git gcc
 fi
 
+if [ ! -d "oneTBB/.git" ]; then
+    echo "Cloning oneTBB ($TbbTag)..."
+    clone "$TbbTag" https://github.com/uxlfoundation/oneTBB.git oneTBB
+fi
+
 # Use the MSYS2 UCRT64 gmp/mpfr/mpc/isl instead of in-tree copies
 rm -rf "$MsysSrc/gcc/gmp"* "$MsysSrc/gcc/mpfr"* "$MsysSrc/gcc/mpc"* "$MsysSrc/gcc/isl"* 2>/dev/null || true
 
@@ -280,7 +292,7 @@ apply_patches() {
     done
 }
 
-for repo in binutils mingw-w64 gcc; do
+for repo in binutils mingw-w64 gcc oneTBB; do
     cd "$MsysSrc/`$repo"
     # Sources must keep LF endings whichever git (MSYS2 or Git for Windows,
     # whose system config sets autocrlf=true) touches the checkout.
@@ -298,7 +310,12 @@ for repo in binutils mingw-w64 gcc; do
             exit 1
         fi
     fi
-    if [ "$Update" = "True" ]; then
+    if [ "`$repo" = oneTBB ]; then   # a fixed release tag, not a branch
+        if [ "`$(git rev-parse HEAD)" != "`$(git rev-parse -q --verify "refs/tags/$TbbTag^{commit}")" ]; then
+            retry git fetch --depth=1 origin tag "$TbbTag"
+            git checkout -q "$TbbTag"
+        fi
+    elif [ "$Update" = "True" ]; then
         echo "Updating `$repo..."
         retry git pull --rebase || { echo "ERROR: git pull failed 3 times in `$repo"; exit 1; }
     fi
@@ -620,6 +637,59 @@ echo "GDB installed -> $MsysPrefix/bin/gdb.exe"
     Run-MsysScript $gdbScript "build-gdb"
 }
 
+# ---------------------------------------------------------------------------
+# Stage: TBB (oneTBB)
+# libstdc++ has two backends for the parallel algorithms: serial, and TBB. It
+# takes TBB when <tbb/tbb.h> exists on the include path (c++config.h), so the
+# headers alone turn it on; -ltbb12 is then needed only by programs that call an
+# algorithm with an execution policy.
+# Only the TBB library: without tbbmalloc it uses the normal malloc, and
+# tbbbind (hwloc) is only for binding to NUMA nodes.
+# The headers go to $Target\include: g++ does not search $StagePrefix\include, and
+# without the headers on its path libstdc++ stays serial without a message.
+# Built with the staged compiler and the Windows cmake + ninja, like the
+# 'import std' test.
+# ---------------------------------------------------------------------------
+function Run-TBB {
+    [void](Prepare-BuildDir "tbb")
+    $dir = Join-Path $BuildRoot "tbb"
+
+    Write-Host ""
+    Write-Host "================================"
+    Write-Host " Stage: oneTBB ($TbbTag)"
+    Write-Host "================================"
+
+    $oldPath = $env:PATH
+    $env:PATH = "$StagePrefix\bin;$oldPath"
+    try {
+        cmake -S (Join-Path $SourceRoot "oneTBB") -B $dir -G Ninja `
+            "-DCMAKE_BUILD_TYPE=Release" `
+            "-DCMAKE_C_COMPILER=$StagePrefix\bin\gcc.exe" `
+            "-DCMAKE_CXX_COMPILER=$StagePrefix\bin\g++.exe" `
+            "-DCMAKE_INSTALL_PREFIX=$StagePrefix" `
+            "-DCMAKE_INSTALL_LIBDIR=lib" `
+            "-DCMAKE_INSTALL_INCLUDEDIR=$Target/include" `
+            "-DTBB_TEST=OFF" `
+            "-DTBB_STRICT=OFF" `
+            "-DTBBMALLOC_BUILD=OFF" `
+            "-DTBB_DISABLE_HWLOC_AUTOMATIC_SEARCH=ON"
+        if ($LASTEXITCODE) { throw "oneTBB: CMake configure failed with exit code $LASTEXITCODE." }
+        cmake --build $dir --parallel $Jobs
+        if ($LASTEXITCODE) { throw "oneTBB: build failed with exit code $LASTEXITCODE." }
+        cmake --install $dir --strip
+        if ($LASTEXITCODE) { throw "oneTBB: install failed with exit code $LASTEXITCODE." }
+    } finally {
+        $env:PATH = $oldPath
+    }
+
+    # oneTBB writes the absolute install prefix into tbb.pc; make it relative,
+    # so that it stays right after the swap (the CMake package already is).
+    $pc = Join-Path $StagePrefix "lib\pkgconfig\tbb.pc"
+    $text = (Get-Content $pc -Raw) -replace '(?m)^prefix=[^\r\n]*', 'prefix=${pcfiledir}/../..'
+    [System.IO.File]::WriteAllText($pc, $text)
+    Write-Host "oneTBB installed -> $StagePrefix"
+}
+
 function Optimize-Toolchain {
     Write-Host ""
     Write-Host "================================"
@@ -706,6 +776,68 @@ endif()
     }
 }
 
+# std::execution::par must run on several threads (without TBB libstdc++ runs it
+# on one, without a warning), and CMake must find the TBB package.
+function Test-Tbb([string]$prefix) {
+    $gpp = Join-Path $prefix "bin\g++.exe"
+    $dir = Join-Path $BuildRoot "verify-tbb"
+    Remove-IfExists $dir
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+    Set-Content (Join-Path $dir "par.cpp") @'
+#include <algorithm>
+#include <chrono>
+#include <execution>
+#include <iostream>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <vector>
+int main() {
+    std::vector<int> v(200);
+    std::mutex m;
+    std::set<std::thread::id> ids;
+    std::for_each(std::execution::par, v.begin(), v.end(), [&](int&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        std::lock_guard lock{m};
+        ids.insert(std::this_thread::get_id());
+    });
+    std::cout << ids.size() << '\n';
+}
+'@
+    Set-Content (Join-Path $dir "CMakeLists.txt") @'
+cmake_minimum_required(VERSION 4.5)
+project(verify_tbb LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(TBB CONFIG REQUIRED)
+add_executable(par par.cpp)
+target_link_libraries(par PRIVATE TBB::tbb)
+'@
+
+    $oldPath = $env:PATH
+    $env:PATH = "$prefix\bin;$oldPath"
+    try {
+        & $gpp -std=c++26 -O2 (Join-Path $dir "par.cpp") -o (Join-Path $dir "par.exe") -ltbb12 *> (Join-Path $dir "par.log")
+        if ($LASTEXITCODE) { throw "TBB test: std::execution::par does not build with -ltbb12 (see $dir\par.log)" }
+        $b = Join-Path $dir "build"
+        cmake -S $dir -B $b -G Ninja "-DCMAKE_CXX_COMPILER=$gpp" "-DTBB_DIR=$prefix\lib\cmake\TBB" *> (Join-Path $dir "configure.log")
+        if ($LASTEXITCODE) { throw "TBB test: find_package(TBB) failed (see $dir\configure.log)" }
+        cmake --build $b *> (Join-Path $dir "build.log")
+        if ($LASTEXITCODE) { throw "TBB test: the build with TBB::tbb failed (see $dir\build.log)" }
+        foreach ($exe in (Join-Path $dir "par.exe"), (Join-Path $b "par.exe")) {
+            $threads = & $exe
+            if ($LASTEXITCODE) { throw "TBB test: $exe ended with exit code $LASTEXITCODE" }
+            if ([int]$threads -le 1 -and $LogicalCores -gt 1) {
+                throw "TBB test: std::execution::par used $threads thread ($exe): libstdc++ does not use TBB"
+            }
+        }
+        Write-Host "  std::execution::par OK ($threads threads), find_package(TBB) OK" -ForegroundColor Green
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
 function Verify-Toolchain([string]$prefix = $StagePrefix) {
     Write-Host ""
     Write-Host "================================"
@@ -752,7 +884,10 @@ function Verify-Toolchain([string]$prefix = $StagePrefix) {
     $objdump = Get-Objdump $prefix
     $missing = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $tools = @(Get-ToolExecutables $prefix)
-    foreach ($exe in $tools) {
+    # The TBB DLL: no tool uses it, but the programs of the user do.
+    $tbbDll = Join-Path $prefix "bin\libtbb12.dll"
+    if (-not (Test-Path $tbbDll)) { throw "libtbb12.dll not found in $prefix\bin (run '-Stage TBB')" }
+    foreach ($exe in $tools + (Get-Item $tbbDll)) {
         foreach ($dll in (Get-DllClosure $objdump $exe.FullName @($exe.DirectoryName))) {
             if (-not (Test-Path (Join-Path $exe.DirectoryName $dll))) {
                 [void]$missing.Add("$dll (needed by $($exe.FullName.Substring($prefix.Length).TrimStart('\')))")
@@ -762,9 +897,18 @@ function Verify-Toolchain([string]$prefix = $StagePrefix) {
     if ($missing.Count) { throw "Missing runtime DLLs (run '-Stage Runtime'):`n  $($missing -join "`n  ")" }
     Write-Host "  runtime DLLs OK ($($tools.Count) executables, no PATH needed)" -ForegroundColor Green
 
-    # 4. Real compile + link + run with import std.
+    # 3d. No path of the staging prefix or the build folder in the TBB package.
+    $tbbText = Get-ChildItem (Join-Path $prefix "lib\cmake\TBB\*"), (Join-Path $prefix "lib\pkgconfig\tbb.pc") -File
+    $leaks = @($tbbText | Select-String -Pattern '\b[A-Za-z]:[/\\]')
+    if ($leaks.Count) { throw "Absolute path in the TBB package: $($leaks[0])" }
+
+    # 4. Real compile + link + run with import std. It links without TBB, so it
+    #    also proves that the TBB headers do not force -ltbb12 on every program.
     Test-ImportStd $prefix
     Write-Host "  import std + std::format test passed" -ForegroundColor Green
+
+    # 5. Parallel algorithms and the TBB package.
+    Test-Tbb $prefix
 }
 
 # ---------------------------------------------------------------------------
@@ -837,6 +981,7 @@ switch ($Stage) {
     'Winpthreads' { Run-Winpthreads }
     'GCC'         { Require-Stage; Run-GCC; Optimize-Toolchain; Copy-RuntimeDlls }
     'GDB'         { Require-Stage; Run-GDB; Optimize-Toolchain; Copy-RuntimeDlls }
+    'TBB'         { Require-Stage; Run-TBB; Copy-RuntimeDlls }
     'Runtime'     { Require-Stage; Copy-RuntimeDlls }
     'Verify'      { Require-Stage; Verify-Toolchain }
     'Install'     { Install-Toolchain }
@@ -850,6 +995,7 @@ switch ($Stage) {
         Run-GDB
         Optimize-Toolchain   # strip first: stripping rewrites files and would break the DLL hardlinks
         Copy-RuntimeDlls
+        Run-TBB              # after the DLLs: cmake starts the staged g++ outside MSYS2
         Install-Toolchain
     }
 }
