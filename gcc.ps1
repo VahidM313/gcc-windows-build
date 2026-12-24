@@ -44,15 +44,16 @@ STAGES (-Stage):
   GDB          Build GDB
   TBB          Build oneTBB. libstdc++ runs std::execution::par on all cores
                only when its headers exist; such programs then link -ltbb12
-               (all other programs do not need it). 'import std' stays on one
-               thread: libstdc++ turns TBB off in bits/std.cc
+               (all other programs do not need it). Also with 'import std':
+               patches\gcc\0004 (upstream turns TBB off in bits/std.cc)
   Runtime      Put every DLL the tools need next to each .exe (hardlinks), so
                the toolchain works without being on PATH. Runs after GCC and
                GDB; alone it can fix any prefix: -Stage Runtime -StagePrefix C:\gcc
   Verify       Check the staged toolchain (single libstdc++, valid
                libstdc++.modules.json, no host files on target paths, DLLs per
                .exe, 'import std' + std::format test with no compiler on PATH,
-               std::execution::par on several threads, find_package(TBB))
+               std::execution::par on several threads, also with 'import std',
+               and find_package(TBB) in a Debug build)
   Install      Verify, then swap the staged prefix into -Prefix
 
   Single stages work on the existing staging prefix, so a failed run can be
@@ -642,7 +643,9 @@ echo "GDB installed -> $MsysPrefix/bin/gdb.exe"
 # libstdc++ has two backends for the parallel algorithms: serial, and TBB. It
 # takes TBB when <tbb/tbb.h> exists on the include path (c++config.h), so the
 # headers alone turn it on; -ltbb12 is then needed only by programs that call an
-# algorithm with an execution policy.
+# algorithm with an execution policy. Upstream std.cc turns TBB off for 'import
+# std'; patches\gcc\0004 keeps it on. patches\oneTBB\0001 repairs a header that
+# does not compile with TBB_USE_DEBUG (TBB::tbb sets it in a CMake Debug build).
 # Only the TBB library: without tbbmalloc it uses the normal malloc, and
 # tbbbind (hwloc) is only for binding to NUMA nodes.
 # The headers go to $Target\include: g++ does not search $StagePrefix\include, and
@@ -805,13 +808,36 @@ int main() {
     std::cout << ids.size() << '\n';
 }
 '@
+    # The same with 'import std': fails to use TBB when patches\gcc\0004 is lost.
+    Set-Content (Join-Path $dir "par_std.cpp") @'
+import std;
+int main() {
+    std::vector<int> v(200);
+    std::mutex m;
+    std::set<std::thread::id> ids;
+    std::for_each(std::execution::par, v.begin(), v.end(), [&](int&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        std::lock_guard lock{m};
+        ids.insert(std::this_thread::get_id());
+    });
+    std::cout << ids.size() << '\n';
+}
+'@
+    # tbb.h with TBB_USE_DEBUG needs patches\oneTBB\0001.
+    Set-Content (Join-Path $dir "debug.cpp") @'
+#include <tbb/tbb.h>
+#ifndef TBB_USE_DEBUG
+#error "TBB::tbb does not set TBB_USE_DEBUG in a Debug build: this test proves nothing"
+#endif
+tbb::spin_rw_mutex debug_test_mutex;
+'@
     Set-Content (Join-Path $dir "CMakeLists.txt") @'
 cmake_minimum_required(VERSION 4.5)
 project(verify_tbb LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(TBB CONFIG REQUIRED)
-add_executable(par par.cpp)
+add_executable(par par.cpp debug.cpp)
 target_link_libraries(par PRIVATE TBB::tbb)
 '@
 
@@ -820,19 +846,24 @@ target_link_libraries(par PRIVATE TBB::tbb)
     try {
         & $gpp -std=c++26 -O2 (Join-Path $dir "par.cpp") -o (Join-Path $dir "par.exe") -ltbb12 *> (Join-Path $dir "par.log")
         if ($LASTEXITCODE) { throw "TBB test: std::execution::par does not build with -ltbb12 (see $dir\par.log)" }
+        Push-Location $dir   # g++ writes gcm.cache into the current folder
+        try {
+            & $gpp -std=c++26 -O2 -fmodules --compile-std-module par_std.cpp -o par_std.exe -lstdc++exp -ltbb12 *> par_std.log
+            if ($LASTEXITCODE) { throw "TBB test: 'import std' with std::execution::par does not build (see $dir\par_std.log)" }
+        } finally { Pop-Location }
         $b = Join-Path $dir "build"
-        cmake -S $dir -B $b -G Ninja "-DCMAKE_CXX_COMPILER=$gpp" "-DTBB_DIR=$prefix\lib\cmake\TBB" *> (Join-Path $dir "configure.log")
+        cmake -S $dir -B $b -G Ninja "-DCMAKE_BUILD_TYPE=Debug" "-DCMAKE_CXX_COMPILER=$gpp" "-DTBB_DIR=$prefix\lib\cmake\TBB" *> (Join-Path $dir "configure.log")
         if ($LASTEXITCODE) { throw "TBB test: find_package(TBB) failed (see $dir\configure.log)" }
         cmake --build $b *> (Join-Path $dir "build.log")
-        if ($LASTEXITCODE) { throw "TBB test: the build with TBB::tbb failed (see $dir\build.log)" }
-        foreach ($exe in (Join-Path $dir "par.exe"), (Join-Path $b "par.exe")) {
+        if ($LASTEXITCODE) { throw "TBB test: the Debug build with TBB::tbb failed (see $dir\build.log)" }
+        foreach ($exe in (Join-Path $dir "par.exe"), (Join-Path $dir "par_std.exe"), (Join-Path $b "par.exe")) {
             $threads = & $exe
             if ($LASTEXITCODE) { throw "TBB test: $exe ended with exit code $LASTEXITCODE" }
             if ([int]$threads -le 1 -and $LogicalCores -gt 1) {
                 throw "TBB test: std::execution::par used $threads thread ($exe): libstdc++ does not use TBB"
             }
         }
-        Write-Host "  std::execution::par OK ($threads threads), find_package(TBB) OK" -ForegroundColor Green
+        Write-Host "  std::execution::par OK ($threads threads), also with import std; find_package(TBB) OK" -ForegroundColor Green
     } finally {
         $env:PATH = $oldPath
     }

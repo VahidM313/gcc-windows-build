@@ -1,0 +1,13 @@
+diff --git a/include/oneapi/tbb/profiling.h b/include/oneapi/tbb/profiling.h
+--- a/include/oneapi/tbb/profiling.h
++++ b/include/oneapi/tbb/profiling.h
+@@ -132,7 +132,8 @@
+         r1::call_itt_notify(static_cast<int>(t), ptr);
+     }
+ 
+-#if (_WIN32||_WIN64) && !__MINGW32__
++// Also for MinGW: tchar is wchar_t there too. Without this a Debug build fails.
++#if (_WIN32||_WIN64)
+     inline void itt_set_sync_name(void* obj, const wchar_t* name) {
+         r1::itt_set_sync_name(obj, name);
+     }

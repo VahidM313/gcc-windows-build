@@ -1,0 +1,19 @@
+diff --git a/libstdc++-v3/src/c++23/std.cc.in b/libstdc++-v3/src/c++23/std.cc.in
+--- a/libstdc++-v3/src/c++23/std.cc.in
++++ b/libstdc++-v3/src/c++23/std.cc.in
+@@ -25,12 +25,9 @@
+ 
+ #include <bits/stdc++.h>
+ 
+-// stdc++.h doesn't include <execution> because of TBB issues;
+-// FIXME for now let's avoid the problem by suppressing TBB.
+-#ifdef _PSTL_PAR_BACKEND_TBB
+-#undef _PSTL_PAR_BACKEND_TBB
+-#define _PSTL_PAR_BACKEND_SERIAL
+-#endif
++// stdc++.h doesn't include <execution>. Upstream turns TBB off here, so that
++// std::execution::par runs on one thread with 'import std'. This toolchain has
++// TBB: keep it on. Only programs that use 'par' then need -ltbb12.
+ #include <execution>
+ 
+ // Module std does include deprecated library interfaces.
