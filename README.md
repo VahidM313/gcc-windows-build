@@ -14,4 +14,4 @@ cd gcc-windows-build
 - `src/` holds the sources as submodules, pinned to the commits of the last build. The script gets them itself.
   `-Update` takes the newest commits.
 - `patches/` holds the local changes to the sources. Each patch has a comment that says why it exists.
-- The sources and patches keep the licenses of their projects.
+- License: [MIT](LICENSE) for the scripts. The sources in `src/` and the patches keep the licenses of their projects.
